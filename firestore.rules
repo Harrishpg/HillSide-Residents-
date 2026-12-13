@@ -1,0 +1,377 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'pgharrish@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'email', 'buildingName', 'workspaceMode', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'buildingName', 'workspaceMode', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.buildingName is string && data.buildingName.size() >= 1 && data.buildingName.size() <= 100 &&
+        data.workspaceMode in ['manager', 'resident'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdminGrant(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+        data.grantedAt is timestamp;
+    }
+
+    function isValidUnit(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'unitNumber', 'floor', 'tower', 'residentName',
+          'residentEmail', 'residentPhone', 'monthlyDuesCents', 'occupancyStatus',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid', 'unitNumber', 'floor', 'tower', 'residentName',
+          'residentEmail', 'residentPhone', 'monthlyDuesCents', 'occupancyStatus',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerUid) &&
+        data.unitNumber is string && data.unitNumber.size() >= 1 && data.unitNumber.size() <= 20 &&
+        data.unitNumber.matches('^[a-zA-Z0-9\\-\\s]+$') &&
+        data.floor is int && data.floor >= 1 && data.floor <= 200 &&
+        data.tower is string && data.tower.size() >= 1 && data.tower.size() <= 40 &&
+        data.residentName is string && data.residentName.size() >= 1 && data.residentName.size() <= 100 &&
+        data.residentEmail is string && data.residentEmail.size() <= 150 &&
+        data.residentPhone is string && data.residentPhone.size() <= 30 &&
+        data.monthlyDuesCents is int && data.monthlyDuesCents > 0 && data.monthlyDuesCents <= 10000000 &&
+        data.occupancyStatus in ['occupied', 'vacant', 'owner_away'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVisitor(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'unitId', 'unitNumber', 'residentName', 'residentEmail',
+          'visitorName', 'visitorPhone', 'purpose', 'passCode', 'vehiclePlate',
+          'notes', 'status', 'checkInAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid', 'unitId', 'unitNumber', 'residentName', 'residentEmail',
+          'visitorName', 'visitorPhone', 'purpose', 'passCode', 'vehiclePlate',
+          'notes', 'status', 'checkInAt', 'checkOutAt', 'createdAt', 'updatedAt'
+        ]) &&
+        (!('checkOutAt' in data.keys()) || data.checkOutAt is timestamp) &&
+        isValidId(data.ownerUid) &&
+        isValidId(data.unitId) &&
+        data.unitNumber is string && data.unitNumber.size() >= 1 && data.unitNumber.size() <= 20 &&
+        data.residentName is string && data.residentName.size() >= 1 && data.residentName.size() <= 100 &&
+        data.residentEmail is string && data.residentEmail.size() <= 150 &&
+        data.visitorName is string && data.visitorName.size() >= 1 && data.visitorName.size() <= 100 &&
+        data.visitorPhone is string && data.visitorPhone.size() <= 30 &&
+        data.purpose in ['guest', 'delivery', 'contractor', 'maintenance', 'realtor'] &&
+        data.passCode is string && data.passCode.size() >= 4 && data.passCode.size() <= 20 &&
+        data.passCode.matches('^[A-Z0-9\\-]+$') &&
+        data.vehiclePlate is string && data.vehiclePlate.size() <= 20 &&
+        data.notes is string && data.notes.size() <= 300 &&
+        data.status in ['expected', 'checked_in', 'checked_out'] &&
+        data.checkInAt is timestamp &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMaintenanceFee(data) {
+      return data.keys().hasAll([
+          'ownerUid', 'unitId', 'unitNumber', 'residentName', 'residentEmail',
+          'billingPeriod', 'category', 'description', 'amountCents', 'paidCents',
+          'dueDate', 'status', 'paymentMethod', 'receiptNumber', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid', 'unitId', 'unitNumber', 'residentName', 'residentEmail',
+          'billingPeriod', 'category', 'description', 'amountCents', 'paidCents',
+          'dueDate', 'status', 'paymentMethod', 'receiptNumber', 'paidAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        (!('paidAt' in data.keys()) || data.paidAt is timestamp) &&
+        isValidId(data.ownerUid) &&
+        isValidId(data.unitId) &&
+        data.unitNumber is string && data.unitNumber.size() >= 1 && data.unitNumber.size() <= 20 &&
+        data.residentName is string && data.residentName.size() >= 1 && data.residentName.size() <= 100 &&
+        data.residentEmail is string && data.residentEmail.size() <= 150 &&
+        data.billingPeriod is string && data.billingPeriod.size() == 7 &&
+        data.billingPeriod.matches('^\\d{4}-\\d{2}$') &&
+        data.category in ['monthly_hoa', 'water_utility', 'parking_bay', 'special_assessment', 'repair_levy'] &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 200 &&
+        data.amountCents is int && data.amountCents > 0 && data.amountCents <= 100000000 &&
+        data.paidCents is int && data.paidCents >= 0 && data.paidCents <= data.amountCents &&
+        data.dueDate is string && data.dueDate.size() >= 10 && data.dueDate.size() <= 20 &&
+        data.dueDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.status in ['pending', 'partial', 'paid', 'overdue', 'waived'] &&
+        data.paymentMethod in ['none', 'ach', 'card', 'check', 'wire'] &&
+        data.receiptNumber is string && data.receiptNumber.size() <= 40 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && (isBootstrappedAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == userId &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isVerified() &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'buildingName', 'workspaceMode', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isValidId(adminId) &&
+        isBootstrappedAdmin() &&
+        isValidAdminGrant(incoming()) &&
+        incoming().uid == adminId &&
+        incoming().grantedAt == request.time;
+      allow update: if isValidId(adminId) &&
+        isBootstrappedAdmin() &&
+        isValidAdminGrant(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().grantedAt == existing().grantedAt;
+      allow delete: if isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    match /units/{unitId} {
+      allow get: if isValidId(unitId) && isVerified() && (
+        isAdmin() ||
+        existing().ownerUid == request.auth.uid ||
+        existing().residentEmail == request.auth.token.email
+      );
+      allow list: if isVerified() && (
+        isBootstrappedAdmin() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.residentEmail == request.auth.token.email
+      );
+      allow create: if isValidId(unitId) &&
+        isVerified() &&
+        isValidUnit(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(unitId) &&
+        isVerified() &&
+        isValidUnit(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'unitNumber', 'floor', 'tower', 'residentName', 'residentEmail',
+              'residentPhone', 'monthlyDuesCents', 'occupancyStatus', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(unitId) && isVerified() && (
+        isAdmin() || existing().ownerUid == request.auth.uid
+      );
+    }
+
+    match /visitors/{visitorId} {
+      allow get: if isValidId(visitorId) && isVerified() && (
+        isAdmin() ||
+        existing().ownerUid == request.auth.uid ||
+        existing().residentEmail == request.auth.token.email
+      );
+      allow list: if isVerified() && (
+        isBootstrappedAdmin() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.residentEmail == request.auth.token.email
+      );
+      allow create: if isValidId(visitorId) &&
+        isVerified() &&
+        isValidVisitor(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'checked_out' || ('checkOutAt' in incoming().keys())) &&
+        exists(/databases/$(database)/documents/units/$(incoming().unitId)) &&
+        get(/databases/$(database)/documents/units/$(incoming().unitId)).data.ownerUid == request.auth.uid;
+      allow update: if isValidId(visitorId) &&
+        isVerified() &&
+        isValidVisitor(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().unitId == existing().unitId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            existing().status != 'checked_out' &&
+            (
+              // Action 1: Check-in an expected visitor
+              (
+                existing().status == 'expected' &&
+                incoming().status == 'checked_in' &&
+                incoming().checkInAt == request.time &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkInAt', 'updatedAt'])
+              ) ||
+              // Action 2: Check-out an active visitor (terminal transition)
+              (
+                existing().status in ['expected', 'checked_in'] &&
+                incoming().status == 'checked_out' &&
+                ('checkOutAt' in incoming().keys()) &&
+                incoming().checkOutAt == request.time &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkOutAt', 'notes', 'updatedAt'])
+              ) ||
+              // Action 3: Update visitor details prior to checkout
+              (
+                incoming().status == existing().status &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'visitorName', 'visitorPhone', 'purpose', 'vehiclePlate', 'notes', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isValidId(visitorId) && isVerified() && (
+        isAdmin() || existing().ownerUid == request.auth.uid
+      );
+    }
+
+    match /maintenanceFees/{feeId} {
+      allow get: if isValidId(feeId) && isVerified() && (
+        isAdmin() ||
+        existing().ownerUid == request.auth.uid ||
+        existing().residentEmail == request.auth.token.email
+      );
+      allow list: if isVerified() && (
+        isBootstrappedAdmin() ||
+        resource.data.ownerUid == request.auth.uid ||
+        resource.data.residentEmail == request.auth.token.email
+      );
+      allow create: if isValidId(feeId) &&
+        isVerified() &&
+        isValidMaintenanceFee(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/units/$(incoming().unitId)) &&
+        get(/databases/$(database)/documents/units/$(incoming().unitId)).data.ownerUid == request.auth.uid;
+      allow update: if isValidId(feeId) &&
+        isVerified() &&
+        isValidMaintenanceFee(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().unitId == existing().unitId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerUid == request.auth.uid &&
+            !(existing().status in ['paid', 'waived']) &&
+            (
+              // Action 1: Record partial or full payment
+              (
+                (
+                  (incoming().status == 'paid' && incoming().paidCents == incoming().amountCents) ||
+                  (incoming().status == 'partial' && incoming().paidCents > 0 && incoming().paidCents < incoming().amountCents)
+                ) &&
+                incoming().paidCents >= existing().paidCents &&
+                ('paidAt' in incoming().keys()) &&
+                incoming().paidAt == request.time &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'paidCents', 'status', 'paymentMethod', 'receiptNumber', 'paidAt', 'updatedAt'
+                ])
+              ) ||
+              // Action 2: Mark overdue
+              (
+                existing().status in ['pending', 'partial'] &&
+                incoming().status == 'overdue' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              ) ||
+              // Action 3: Waive fee (terminal)
+              (
+                incoming().status == 'waived' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'description', 'updatedAt'])
+              ) ||
+              // Action 4: Edit invoice line item before settlement
+              (
+                incoming().status == existing().status &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'category', 'description', 'amountCents', 'dueDate', 'billingPeriod', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if isValidId(feeId) && isVerified() && (
+        isAdmin() || existing().ownerUid == request.auth.uid
+      );
+    }
+  }
+}

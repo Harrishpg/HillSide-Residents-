@@ -1,0 +1,8 @@
+{
+  "name": "Hillside Residences — Visitor & Fee Ledger",
+  "description": "Apartment concierge visitor check-in log, digital pass registry, and monthly maintenance fee ledger for residential property operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
